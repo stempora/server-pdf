@@ -1,5 +1,5 @@
 const express = require('express');
-const puppeteer = require('puppeteer');
+const puppeteer = require('puppeteer-core');
 const pLimit = require('p-limit');
 const fs = require('fs');
 const path = require('path');
@@ -11,6 +11,11 @@ const {
   readJson
 } = require('./key-store');
 const { MetricsStore, fingerprintApiKey, emptyMetric } = require('./metrics-store');
+const {
+  createNetworkGuard,
+  parseAllowedHosts,
+  UrlNotAllowedError
+} = require('./network-guard');
 
 const MAX_CONCURRENT_REQUESTS =
   parseInt(process.env.MAX_CONCURRENT_REQUESTS, 10) || 20;
@@ -39,6 +44,21 @@ function parseBoundedInteger(name, defaultValue, minimum, maximum) {
     );
   }
   return value;
+}
+
+function parseBoolean(name, defaultValue) {
+  const rawValue = process.env[name];
+  if (rawValue === undefined || rawValue === '') return defaultValue;
+  if (/^(?:1|true|yes|on)$/i.test(rawValue)) return true;
+  if (/^(?:0|false|no|off)$/i.test(rawValue)) return false;
+  throw new Error(`${name} must be true or false`);
+}
+
+function parseTrustProxy(rawValue) {
+  if (rawValue === undefined || rawValue === '') return 'loopback';
+  if (/^(?:true|false)$/i.test(rawValue)) return rawValue.toLowerCase() === 'true';
+  if (/^\d+$/.test(rawValue)) return Number(rawValue);
+  return rawValue.split(',').map(item => item.trim()).filter(Boolean);
 }
 
 const PDF_REQUEST_TIMEOUT_MS = parseBoundedInteger(
@@ -80,6 +100,35 @@ const METRICS_MAX_PENDING_EVENTS = parseBoundedInteger(
 const METRICS_QUERY_TIMEOUT_MS = parseBoundedInteger(
   'METRICS_QUERY_TIMEOUT_MS', 1000, 100, 10000
 );
+// Chrome's sandbox is on unless explicitly disabled (only for hosts where it cannot start).
+const CHROME_NO_SANDBOX = parseBoolean('CHROME_NO_SANDBOX', false);
+// Kept on by default for compatibility with internal sites using self-signed certificates.
+const IGNORE_HTTPS_ERRORS = parseBoolean('IGNORE_HTTPS_ERRORS', true);
+// Blocks rendered pages from reaching loopback, private, link-local and reserved addresses.
+const PDF_BLOCK_PRIVATE_NETWORKS = parseBoolean('PDF_BLOCK_PRIVATE_NETWORKS', true);
+// Hosts that may be rendered even when they resolve to private addresses (e.g. intranet sites).
+const PDF_ALLOWED_HOSTS = parseAllowedHosts(process.env.PDF_ALLOWED_HOSTS);
+const NETWORK_IDLE_TIMEOUT_MS = parseBoundedInteger(
+  'NETWORK_IDLE_TIMEOUT_MS', 10000, 0, 120000
+);
+const NETWORK_IDLE_TIME_MS = parseBoundedInteger(
+  'NETWORK_IDLE_TIME_MS', 500, 0, 10000
+);
+const LOG_RETENTION_DAYS = parseBoundedInteger(
+  'LOG_RETENTION_DAYS', 30, 0, 3650
+);
+const MAX_PENDING_PER_KEY = parseBoundedInteger(
+  'MAX_PENDING_PER_KEY', 100, 0, 1000000
+);
+const MAX_HTML_BYTES = parseBoundedInteger(
+  'MAX_HTML_BYTES', 5 * 1024 * 1024, 1024, 100 * 1024 * 1024
+);
+const ALLOW_QUERY_API_KEY = parseBoolean('ALLOW_QUERY_API_KEY', true);
+const TRUST_PROXY = parseTrustProxy(process.env.TRUST_PROXY);
+const networkGuard = createNetworkGuard({
+  enabled: PDF_BLOCK_PRIVATE_NETWORKS,
+  allowedHosts: PDF_ALLOWED_HOSTS
+});
 
 if (!fs.existsSync(LOG_DIR)) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -130,10 +179,43 @@ const queuedPdfRequests = new Set();
 const activityWaiters = new Set();
 
 let currentDate = new Date().toISOString().slice(0, 10);
-let logStream = fs.createWriteStream(
-  path.join(LOG_DIR, `${currentDate}.log`),
-  { flags: 'a' }
-);
+let logStream = openLogStream(currentDate);
+const keyPendingCounts = new Map();
+
+function openLogStream(date) {
+  const stream = fs.createWriteStream(
+    path.join(LOG_DIR, `${date}.log`),
+    { flags: 'a' }
+  );
+  // A full or read-only disk must not crash the PDF service.
+  stream.on('error', err => {
+    console.error(`[LOG] Write error: ${err.message}`);
+  });
+  return stream;
+}
+
+function removeExpiredLogs(now = new Date()) {
+  if (LOG_RETENTION_DAYS <= 0) return;
+  const cutoff = new Date(now.getTime() - LOG_RETENTION_DAYS * 86400000)
+    .toISOString()
+    .slice(0, 10);
+  let entries;
+  try {
+    entries = fs.readdirSync(LOG_DIR);
+  } catch (err) {
+    console.error(`[LOG] Cannot list ${LOG_DIR}: ${err.message}`);
+    return;
+  }
+  for (const entry of entries) {
+    const match = entry.match(/^(\d{4}-\d{2}-\d{2})\.log$/);
+    if (!match || match[1] >= cutoff) continue;
+    try {
+      fs.unlinkSync(path.join(LOG_DIR, entry));
+    } catch (err) {
+      console.error(`[LOG] Cannot remove ${entry}: ${err.message}`);
+    }
+  }
+}
 
 function sanitizeRequestUrl(originalUrl) {
   try {
@@ -174,15 +256,18 @@ function logRequest(req, requestId) {
 
     currentDate = today;
 
-    logStream = fs.createWriteStream(
-      path.join(LOG_DIR, `${currentDate}.log`),
-      { flags: 'a' }
-    );
+    logStream = openLogStream(currentDate);
+    removeExpiredLogs(now);
   }
 
   logStream.write(
     `[${timestamp}] requestId=${requestId} ip=${ip} ${link}\n`
   );
+}
+
+// puppeteer-core 25 replaced Browser#isConnected() with the `connected` getter.
+function isBrowserConnected(instance) {
+  return Boolean(instance?.connected);
 }
 
 async function launchBrowser() {
@@ -191,16 +276,16 @@ async function launchBrowser() {
   const launchedBrowser = await puppeteer.launch({
     executablePath: CHROME_PATH,
 
-    // Ignoră certificatele expirate, self-signed sau emise
-    // pentru un alt hostname.
-    ignoreHTTPSErrors: true,
-    acceptInsecureCerts: true,
+    // Cu IGNORE_HTTPS_ERRORS=true se acceptă certificatele expirate,
+    // self-signed sau emise pentru un alt hostname.
+    acceptInsecureCerts: IGNORE_HTTPS_ERRORS,
 
     args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
+      ...(CHROME_NO_SANDBOX
+        ? ['--no-sandbox', '--disable-setuid-sandbox']
+        : []),
       '--disable-dev-shm-usage',
-      '--ignore-certificate-errors'
+      ...(IGNORE_HTTPS_ERRORS ? ['--ignore-certificate-errors'] : [])
     ]
   });
 
@@ -269,7 +354,7 @@ function remainingUntil(deadline) {
 async function closeBrowserInstance(instance) {
   if (!instance) return;
   try {
-    if (instance.isConnected()) {
+    if (isBrowserConnected(instance)) {
       await instance.close();
     }
   } catch (err) {
@@ -285,7 +370,7 @@ async function getOrLaunchBrowser() {
   if (browserTransitionPromise) {
     await browserTransitionPromise;
   }
-  if (browser && browser.isConnected()) {
+  if (browser && isBrowserConnected(browser)) {
     return browser;
   }
   if (!browserLaunchPromise) {
@@ -336,7 +421,7 @@ async function recoverBrowser(failedBrowser) {
   if (
     browser &&
     browser !== failedBrowser &&
-    browser.isConnected()
+    isBrowserConnected(browser)
   ) {
     return browser;
   }
@@ -365,7 +450,7 @@ async function recycleTimedOutBrowser(affectedBrowser, cleanupDeadline) {
       Math.min(remainingUntil(cleanupDeadline), 250)
     );
   }
-  if (affectedBrowser && !affectedBrowser.isConnected()) {
+  if (affectedBrowser && !isBrowserConnected(affectedBrowser)) {
     const launchResult = await settleWithin(
       getOrLaunchBrowser(),
       remainingUntil(cleanupDeadline)
@@ -401,7 +486,7 @@ async function recycleTimedOutBrowser(affectedBrowser, cleanupDeadline) {
     }
     if (shuttingDown) return browser;
     if (browser === affectedBrowser) browser = null;
-    if (browser && browser.isConnected()) return browser;
+    if (browser && isBrowserConnected(browser)) return browser;
     return launchBrowser();
   })().finally(() => {
     browserTransitionPromise = null;
@@ -448,6 +533,136 @@ function validateTargetUrl(value) {
   }
 
   return parsed.toString();
+}
+
+const PDF_FORMATS = new Map(
+  ['A3', 'A4', 'A5', 'Letter', 'Legal', 'Tabloid'].map(name => [name.toLowerCase(), name])
+);
+
+class PdfOptionsError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'PdfOptionsError';
+  }
+}
+
+function firstValue(value) {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function parseOptionalBoolean(value, name) {
+  value = firstValue(value);
+  if (value === undefined || value === null || value === '') return false;
+  if (typeof value === 'boolean') return value;
+  if (/^(?:1|true|yes)$/i.test(String(value))) return true;
+  if (/^(?:0|false|no)$/i.test(String(value))) return false;
+  throw new PdfOptionsError(`\`${name}\` must be true or false`);
+}
+
+function parseMargin(value) {
+  value = firstValue(value);
+  const defaults = { top: 20, right: 15, bottom: 20, left: 15 };
+  if (value === undefined || value === null || value === '') return defaults;
+  const parts = (typeof value === 'number' ? [value] : String(value).split(','))
+    .map(part => Number(String(part).trim().replace(/mm$/i, '')));
+  if (
+    ![1, 2, 4].includes(parts.length) ||
+    parts.some(part => !Number.isFinite(part) || part < 0 || part > 100)
+  ) {
+    throw new PdfOptionsError(
+      '`margin` must be 1, 2 or 4 comma-separated values in mm between 0 and 100'
+    );
+  }
+  if (parts.length === 1) {
+    return { top: parts[0], right: parts[0], bottom: parts[0], left: parts[0] };
+  }
+  if (parts.length === 2) {
+    return { top: parts[0], right: parts[1], bottom: parts[0], left: parts[1] };
+  }
+  return { top: parts[0], right: parts[1], bottom: parts[2], left: parts[3] };
+}
+
+function sanitizeFilename(value) {
+  value = firstValue(value);
+  if (value === undefined || value === null || value === '') return 'document.pdf';
+  const base = String(value)
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\.pdf$/i, '')
+    .replace(/[^A-Za-z0-9._ -]+/g, '_')
+    .replace(/^[.\s]+/, '')
+    .trim()
+    .slice(0, 150);
+  return `${base || 'document'}.pdf`;
+}
+
+function parsePdfOptions(input) {
+  const formatValue = firstValue(input.format);
+  let format = 'A4';
+  if (formatValue !== undefined && formatValue !== null && formatValue !== '') {
+    format = PDF_FORMATS.get(String(formatValue).toLowerCase());
+    if (!format) {
+      throw new PdfOptionsError(
+        `\`format\` must be one of ${Array.from(PDF_FORMATS.values()).join(', ')}`
+      );
+    }
+  }
+  const margin = parseMargin(input.margin);
+  return {
+    pdf: {
+      format,
+      landscape: parseOptionalBoolean(input.landscape, 'landscape'),
+      printBackground: true,
+      margin: Object.fromEntries(
+        Object.entries(margin).map(([side, mm]) => [side, `${mm}mm`])
+      )
+    },
+    filename: sanitizeFilename(input.filename),
+    download: parseOptionalBoolean(input.download, 'download')
+  };
+}
+
+function contentDisposition(filename, download) {
+  return `${download ? 'attachment' : 'inline'}; filename="${filename}"`;
+}
+
+async function handleInterceptedRequest(request, page, context, requestId) {
+  if (request.isInterceptResolutionHandled?.()) return;
+  const requestUrl = request.url();
+  try {
+    await networkGuard.assertAllowed(requestUrl);
+  } catch (error) {
+    const reason = error instanceof UrlNotAllowedError ? error.message : 'Guard failure';
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      context.blockedNavigation = reason;
+    }
+    console.error(
+      `[BLOCKED] requestId=${requestId} url=${requestUrl.slice(0, 300)} reason=${reason}`
+    );
+    await request.abort('blockedbyclient').catch(() => {});
+    return;
+  }
+  await request.continue().catch(() => {});
+}
+
+async function waitForPageAssets(page, context, requestId) {
+  // Lazy images below the fold would otherwise be missing from the PDF.
+  await page.evaluate(() => {
+    for (const image of document.querySelectorAll('img[loading="lazy"]')) {
+      image.loading = 'eager';
+    }
+  });
+  if (NETWORK_IDLE_TIMEOUT_MS <= 0) return;
+  const timeout = Math.min(NETWORK_IDLE_TIMEOUT_MS, remainingUntil(context.deadline));
+  if (timeout <= 0) return;
+  try {
+    await page.waitForNetworkIdle({ idleTime: NETWORK_IDLE_TIME_MS, timeout });
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    console.warn(
+      `[PDF] Network still busy after ${timeout} ms; rendering anyway requestId=${requestId}`
+    );
+  }
 }
 
 class PdfRequestTimeoutError extends Error {
@@ -542,7 +757,8 @@ function releaseContextPage(context, page) {
   notifyActivityChange();
 }
 
-async function generatePdfAttempt(url, requestId, context) {
+async function generatePdfAttempt(source, requestId, context) {
+  const url = source.url || 'inline-html';
   let page = null;
   let attemptBrowser = null;
 
@@ -571,10 +787,34 @@ async function generatePdfAttempt(url, requestId, context) {
       PAGE_TIMEOUT_MS
     );
 
-    await page.goto(url, {
-      waitUntil: 'domcontentloaded',
-      timeout: NAVIGATION_TIMEOUT_MS
+    context.blockedNavigation = null;
+    await page.setRequestInterception(true);
+    page.on('request', request => {
+      void handleInterceptedRequest(request, page, context, requestId);
     });
+
+    try {
+      if (source.html !== undefined) {
+        await page.setContent(source.html, {
+          waitUntil: 'domcontentloaded',
+          timeout: NAVIGATION_TIMEOUT_MS
+        });
+      } else {
+        await page.goto(url, {
+          waitUntil: 'domcontentloaded',
+          timeout: NAVIGATION_TIMEOUT_MS
+        });
+      }
+    } catch (error) {
+      if (context.blockedNavigation) {
+        throw new UrlNotAllowedError(
+          `Navigation blocked: ${context.blockedNavigation}`
+        );
+      }
+      throw error;
+    }
+
+    await waitForPageAssets(page, context, requestId);
 
     await page.evaluate(async fontTimeout => {
       if (!document.fonts || !document.fonts.ready) {
@@ -593,16 +833,7 @@ async function generatePdfAttempt(url, requestId, context) {
       await sleep(RENDER_DELAY_MS);
     }
 
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '20mm',
-        bottom: '20mm',
-        left: '15mm',
-        right: '15mm'
-      }
-    });
+    const pdfBuffer = await page.pdf(source.pdfOptions);
 
     console.log(
       `[PDF OK] requestId=${requestId} url=${url}`
@@ -627,10 +858,10 @@ async function generatePdfAttempt(url, requestId, context) {
   }
 }
 
-async function generatePdfWithRetry(url, requestId, context) {
+async function generatePdfWithRetry(source, requestId, context) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const result = await generatePdfAttempt(url, requestId, context);
+      const result = await generatePdfAttempt(source, requestId, context);
       if (browser === result.attemptBrowser) {
         browserProcessedRequests += 1;
       }
@@ -663,7 +894,8 @@ async function generatePdfWithRetry(url, requestId, context) {
   throw new Error('PDF generation failed after browser recovery');
 }
 
-async function generatePdf(url, requestId) {
+async function generatePdf(source, requestId) {
+  const url = source.url || 'inline-html';
   const context = {
     deadline: Date.now() + PDF_REQUEST_TIMEOUT_MS,
     page: null,
@@ -673,7 +905,7 @@ async function generatePdf(url, requestId) {
     timedOut: false
   };
   let timeoutId;
-  const operationPromise = generatePdfWithRetry(url, requestId, context);
+  const operationPromise = generatePdfWithRetry(source, requestId, context);
   const timeoutPromise = new Promise(resolve => {
     timeoutId = setTimeout(() => {
       context.timedOut = true;
@@ -755,6 +987,17 @@ async function shutdown(signal) {
 
   console.log(`[SHUTDOWN] Received ${signal}`);
 
+  // Armed first so that a slow client cannot keep the process alive past the deadline.
+  const forceExitTimer = setTimeout(() => {
+    console.error(
+      '[SHUTDOWN] Timed out; forcing exit'
+    );
+
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+
+  forceExitTimer.unref();
+
   const queuedResponseFlushes = [];
   for (const queued of queuedPdfRequests) {
     if (!queued.res.headersSent && !queued.res.writableEnded) {
@@ -771,16 +1014,6 @@ async function shutdown(signal) {
   const serverClosePromise = server
     ? new Promise(resolve => server.close(resolve))
     : Promise.resolve();
-
-  const forceExitTimer = setTimeout(() => {
-    console.error(
-      '[SHUTDOWN] Timed out; forcing exit'
-    );
-
-    process.exit(1);
-  }, SHUTDOWN_TIMEOUT_MS);
-
-  forceExitTimer.unref();
 
   try {
     console.log(
@@ -817,12 +1050,15 @@ async function main() {
   for (const item of keyStore.list().keys) {
     metricsStore.record(item.key, item.name, 'registered');
   }
+  removeExpiredLogs();
   await getBrowser();
 
   const app = express();
 
-  app.set('trust proxy', true);
-  app.use(express.json({ limit: '16kb' }));
+  app.set('trust proxy', TRUST_PROXY);
+  app.disable('x-powered-by');
+  const adminJson = express.json({ limit: '16kb' });
+  const pdfJson = express.json({ limit: MAX_HTML_BYTES });
 
   app.use((req, res, next) => {
     req.requestId =
@@ -839,9 +1075,9 @@ async function main() {
   });
 
   app.use('/pdf', (req, res, next) => {
-    const key =
-      req.query.apikey ||
-      req.headers['x-api-key'];
+    const headerKey = req.headers['x-api-key'];
+    const queryKey = ALLOW_QUERY_API_KEY ? req.query.apikey : undefined;
+    const key = headerKey || queryKey;
 
     if (!keyStore.isValid(key)) {
       return res
@@ -872,6 +1108,7 @@ async function main() {
 
     next();
   });
+  app.use('/admin', adminJson);
 
   app.use((req, res, next) => {
     if (shuttingDown) {
@@ -979,30 +1216,66 @@ async function main() {
     }
   });
 
-  app.get('/pdf', (req, res) => {
+  function rejectPdfRequest(req, res, status, message) {
+    metricsStore.record(req.apiKey, req.apiKeyName, 'validation_error');
+    return res.status(status).send(message);
+  }
+
+  async function handlePdfRequest(req, res, input) {
+    // req.destroyed cannot signal a disconnect: Node destroys the request stream
+    // as soon as a POST body has been fully read. Track the response instead.
+    let clientClosed = false;
+    res.once('close', () => { clientClosed = true; });
+    const clientGone = () => clientClosed || res.writableEnded;
+
     if (shuttingDown) {
       return res
         .status(503)
         .send('Service is shutting down');
     }
 
-    let url;
+    const source = {};
 
     try {
-      if (!req.query.url) {
-        metricsStore.record(req.apiKey, req.apiKeyName, 'validation_error');
-        return res
-          .status(400)
-          .send('Missing `url` query parameter');
+      source.pdfOptions = parsePdfOptions(input);
+    } catch (err) {
+      return rejectPdfRequest(req, res, 400, `Invalid options: ${err.message}`);
+    }
+
+    const html = firstValue(input.html);
+    const rawUrl = firstValue(input.url);
+    if (html !== undefined && html !== null) {
+      if (typeof html !== 'string' || html.length === 0) {
+        return rejectPdfRequest(req, res, 400, '`html` must be a non-empty string');
+      }
+      source.html = html;
+    } else {
+      try {
+        if (!rawUrl) {
+          return rejectPdfRequest(req, res, 400, 'Missing `url` parameter');
+        }
+
+        source.url = validateTargetUrl(String(rawUrl));
+      } catch (err) {
+        return rejectPdfRequest(req, res, 400, `Invalid URL: ${err.message}`);
       }
 
-      url = validateTargetUrl(req.query.url);
-    } catch (err) {
-      metricsStore.record(req.apiKey, req.apiKeyName, 'validation_error');
-      return res
-        .status(400)
-        .send(`Invalid URL: ${err.message}`);
+      try {
+        await networkGuard.assertAllowed(source.url);
+      } catch (err) {
+        console.error(
+          `[BLOCKED] requestId=${req.requestId} url=${source.url} reason=${err.message}`
+        );
+        return rejectPdfRequest(req, res, 400, `URL not allowed: ${err.message}`);
+      }
     }
+
+    const url = source.url || 'inline-html';
+    const filename = source.pdfOptions.filename;
+    const download = source.pdfOptions.download;
+    source.pdfOptions = source.pdfOptions.pdf;
+
+    if (clientGone()) return;
 
     if (limit.pendingCount >= MAX_QUEUE_SIZE) {
       metricsStore.record(req.apiKey, req.apiKeyName, 'queue_rejected');
@@ -1023,15 +1296,31 @@ async function main() {
         );
     }
 
+    const keyPending = keyPendingCounts.get(req.apiKey) || 0;
+    if (MAX_PENDING_PER_KEY > 0 && keyPending >= MAX_PENDING_PER_KEY) {
+      metricsStore.record(req.apiKey, req.apiKeyName, 'queue_rejected');
+      console.error(
+        `[KEY LIMIT] requestId=${req.requestId} key=${req.apiKeyName || 'unnamed'} ` +
+        `pending=${keyPending} url=${url}`
+      );
+      res.setHeader('Retry-After', '10');
+      return res
+        .status(429)
+        .send('Too many concurrent PDF requests for this API key');
+    }
+    keyPendingCounts.set(req.apiKey, keyPending + 1);
+    const releaseKeySlot = () => {
+      const remaining = (keyPendingCounts.get(req.apiKey) || 1) - 1;
+      if (remaining > 0) keyPendingCounts.set(req.apiKey, remaining);
+      else keyPendingCounts.delete(req.apiKey);
+    };
+
     const queuedRequest = { req, res };
     queuedPdfRequests.add(queuedRequest);
 
     limit(async () => {
       queuedPdfRequests.delete(queuedRequest);
-      if (
-        res.writableEnded ||
-        req.destroyed
-      ) {
+      if (clientGone()) {
         return;
       }
 
@@ -1048,7 +1337,7 @@ async function main() {
       metricsStore.record(req.apiKey, req.apiKeyName, 'started');
       try {
         const pdfBuffer = await generatePdf(
-          url,
+          source,
           req.requestId
         );
         metricsStore.record(
@@ -1061,7 +1350,8 @@ async function main() {
         ) {
           res
             .type('application/pdf')
-            .send(pdfBuffer);
+            .setHeader('Content-Disposition', contentDisposition(filename, download));
+          res.send(pdfBuffer);
         }
       } catch (err) {
         console.error(
@@ -1076,6 +1366,12 @@ async function main() {
           !res.headersSent &&
           !res.writableEnded
         ) {
+          if (err instanceof UrlNotAllowedError) {
+            metricsStore.record(req.apiKey, req.apiKeyName, 'validation_error');
+            res.status(400).send(`URL not allowed: ${err.message}`);
+            return;
+          }
+
           const status =
             err.name === 'TimeoutError'
               ? 504
@@ -1116,19 +1412,44 @@ async function main() {
             'PDF service unavailable, please try again later'
           );
       }
-    });
+    }).finally(releaseKeySlot);
+  }
+
+  app.get('/pdf', (req, res, next) => {
+    handlePdfRequest(req, res, req.query).catch(next);
   });
 
-  app.get('/health', async (_req, res) => {
+  app.post('/pdf', pdfJson, (req, res, next) => {
+    if (!req.is('application/json') || !req.body || typeof req.body !== 'object') {
+      return rejectPdfRequest(
+        req, res, 415, 'POST /pdf expects a JSON body with `html` or `url`'
+      );
+    }
+    handlePdfRequest(req, res, req.body).catch(next);
+  });
+
+  app.get('/health', async (req, res) => {
     try {
       const connected = Boolean(
-        browser && browser.isConnected()
+        browser && isBrowserConnected(browser)
       );
 
       const status =
         connected && !shuttingDown
           ? 'ok'
           : 'error';
+
+      // Unauthenticated callers (load balancers, the watchdog) only get the status;
+      // versions, queue and memory details require the master key.
+      if (!isBearerAuthorized(req.headers.authorization, masterKey)) {
+        return res
+          .status(status === 'ok' ? 200 : 503)
+          .json({
+            status,
+            browser: connected ? 'connected' : 'disconnected',
+            shuttingDown
+          });
+      }
 
       let version = null;
 
@@ -1163,10 +1484,10 @@ async function main() {
             Math.round(process.uptime())
         });
     } catch (err) {
+      console.error(`[HEALTH] ${err.message}`);
       res.status(503).json({
         status: 'error',
-        browser: 'unavailable',
-        error: err.message
+        browser: 'unavailable'
       });
     }
   });
@@ -1177,18 +1498,24 @@ async function main() {
       : Number.isInteger(err?.status) ? err.status : 500;
 
     console.error(
-      `[ADMIN ERROR] requestId=${req.requestId} ` +
+      `[REQUEST ERROR] requestId=${req.requestId} ` +
       `type=${err.name || 'Error'} message=${err.message}`
     );
 
-    res.status(status).json({
-      success: false,
-      error: status === 500
-        ? 'Internal server error'
-        : status === 400 && !(err instanceof KeyStoreError)
-          ? 'Invalid JSON payload'
-          : err.message
-    });
+    if (res.headersSent) return;
+
+    let message;
+    if (status >= 500) {
+      message = status === 503 ? err.message : 'Internal server error';
+    } else if (err.type === 'entity.parse.failed') {
+      message = 'Invalid JSON payload';
+    } else if (err.type === 'entity.too.large') {
+      message = 'Payload too large';
+    } else {
+      message = err.message;
+    }
+
+    res.status(status).json({ success: false, error: message });
   });
 
   server = app.listen(PORT, () => {

@@ -24,10 +24,14 @@ test('watchdog units and installer preserve the intended systemd boundary', () =
   assert.match(installer, /systemctl enable --now html2pdf-watchdog\.timer/);
   assert.doesNotMatch(installer, /(?:restart|start) html2pdf\.service/);
   for (const setting of [
-    'Type=oneshot', 'User=root', 'WorkingDirectory=/home/pdf/server',
-    'EnvironmentFile=-/home/pdf/server/environment',
-    'ExecStart=/home/pdf/server/scripts/watchdog.sh'
+    'Type=oneshot', 'User=root', 'WorkingDirectory=/',
+    'EnvironmentFile=-/etc/default/html2pdf-watchdog',
+    'ExecStart=/usr/local/lib/html2pdf/watchdog.sh'
   ]) assert.ok(service.includes(setting), `Missing ${setting}`);
+  // Root must never execute or source anything the pdf user can modify.
+  assert.doesNotMatch(service, /\/home\/pdf/);
+  assert.match(installer, /install -o root -g root -m 0755 scripts\/watchdog\.sh "\$\{LIB_DIR\}\/watchdog\.sh"/);
+  assert.doesNotMatch(installer, /chmod 0755 scripts\/watchdog\.sh/);
   for (const setting of [
     'OnBootSec=30s', 'OnUnitActiveSec=30s', 'AccuracySec=1s',
     'Persistent=false', 'Unit=html2pdf-watchdog.service'

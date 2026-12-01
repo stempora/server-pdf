@@ -6,6 +6,8 @@ After=html2pdf.service
 Type=oneshot
 User=root
 Group=root
-WorkingDirectory=/home/pdf/server
-EnvironmentFile=-/home/pdf/server/environment
-ExecStart=/home/pdf/server/scripts/watchdog.sh
+# Runs as root, so the script and its configuration must live outside the
+# pdf-owned application directory (the pdf user must not be able to edit them).
+WorkingDirectory=/
+EnvironmentFile=-/etc/default/html2pdf-watchdog
+ExecStart=/usr/local/lib/html2pdf/watchdog.sh
