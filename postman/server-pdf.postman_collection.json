@@ -11,7 +11,7 @@
       "item": [
         {
           "name": "Health",
-          "request": { "method": "GET", "header": [], "url": "{{base_url}}/health" },
+          "request": { "method": "GET", "header": [{ "key": "Authorization", "value": "Bearer {{master_key}}", "type": "text" }], "url": "{{base_url}}/health" },
           "event": [{ "listen": "test", "script": { "exec": [
             "pm.test('status is 200', () => pm.response.to.have.status(200));",
             "pm.test('response is JSON', () => pm.response.to.be.json);"
@@ -32,6 +32,45 @@
           "event": [{ "listen": "test", "script": { "exec": [
             "pm.test('status is 200', () => pm.response.to.have.status(200));",
             "pm.test('response is PDF', () => pm.expect(pm.response.headers.get('Content-Type')).to.include('application/pdf'));"
+          ] } }]
+        },
+        {
+          "name": "Generate PDF with options",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "X-API-Key", "value": "{{api_key}}", "type": "text" }],
+            "url": { "raw": "{{base_url}}/pdf?url={{pdf_url}}&format=A4&landscape=true&margin=10,15&filename=raport&download=true", "host": ["{{base_url}}"], "path": ["pdf"], "query": [{ "key": "url", "value": "{{pdf_url}}" }, { "key": "format", "value": "A4" }, { "key": "landscape", "value": "true" }, { "key": "margin", "value": "10,15" }, { "key": "filename", "value": "raport" }, { "key": "download", "value": "true" }] }
+          },
+          "event": [{ "listen": "test", "script": { "exec": [
+            "pm.test('status is 200', () => pm.response.to.have.status(200));",
+            "pm.test('download filename', () => pm.expect(pm.response.headers.get('Content-Disposition')).to.include('raport.pdf'));"
+          ] } }]
+        },
+        {
+          "name": "Generate PDF from HTML",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-API-Key", "value": "{{api_key}}", "type": "text" },
+              { "key": "Content-Type", "value": "application/json", "type": "text" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"html\": \"<h1>Salut</h1><p>Document generat din HTML.</p>\",\n  \"format\": \"A4\",\n  \"filename\": \"salut\"\n}" },
+            "url": "{{base_url}}/pdf"
+          },
+          "event": [{ "listen": "test", "script": { "exec": [
+            "pm.test('status is 200', () => pm.response.to.have.status(200));",
+            "pm.test('response is PDF', () => pm.expect(pm.response.headers.get('Content-Type')).to.include('application/pdf'));"
+          ] } }]
+        },
+        {
+          "name": "Internal URL is refused",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "X-API-Key", "value": "{{api_key}}", "type": "text" }],
+            "url": { "raw": "{{base_url}}/pdf?url=http://169.254.169.254/latest/meta-data/", "host": ["{{base_url}}"], "path": ["pdf"], "query": [{ "key": "url", "value": "http://169.254.169.254/latest/meta-data/" }] }
+          },
+          "event": [{ "listen": "test", "script": { "exec": [
+            "pm.test('status is 400', () => pm.response.to.have.status(400));"
           ] } }]
         }
       ]

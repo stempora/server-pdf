@@ -10,6 +10,9 @@ Aplicația rulează ca utilizatorul Linux `pdf`, exclusiv din:
 /home/pdf/server
 ├── server.js
 ├── key-store.js
+├── network-guard.js
+├── metrics-store.js
+├── metrics-worker.js
 ├── package.json
 ├── package-lock.json
 ├── node_modules/
@@ -18,7 +21,9 @@ Aplicația rulează ca utilizatorul Linux `pdf`, exclusiv din:
 ├── apikeys.json
 ├── api-key-metadata.json
 ├── .deployed-commit
+├── data/
 ├── logs/
+├── scripts/
 └── postman/
 ```
 
@@ -55,6 +60,15 @@ PDF_REQUEST_TIMEOUT_MS=60000
 PDF_TIMEOUT_CLEANUP_MS=3000
 BROWSER_MAX_REQUESTS=5000
 BROWSER_MAX_UPTIME_SECONDS=21600
+PDF_BLOCK_PRIVATE_NETWORKS=true
+PDF_ALLOWED_HOSTS=
+IGNORE_HTTPS_ERRORS=true
+CHROME_NO_SANDBOX=false
+NETWORK_IDLE_TIMEOUT_MS=10000
+MAX_PENDING_PER_KEY=100
+LOG_RETENTION_DAYS=30
+ALLOW_QUERY_API_KEY=true
+TRUST_PROXY=loopback
 WATCHDOG_URL=http://127.0.0.1:8214/health
 WATCHDOG_TIMEOUT_SECONDS=10
 WATCHDOG_FAILURE_THRESHOLD=2
@@ -64,6 +78,25 @@ WATCHDOG_RESTART_COOLDOWN_SECONDS=60
 `PDF_REQUEST_TIMEOUT_MS` limitează întregul ciclu al unei cereri, inclusiv singura reîncercare permisă după o eroare recuperabilă Chrome. Cleanup-ul are un buget separat și strict, `PDF_TIMEOUT_CLEANUP_MS`; implicit răspunsul este limitat la 60 s de procesare plus maximum 3 s de cleanup. La timeout pagina este închisă, iar dacă închiderea Chrome se blochează procesul afectat primește `SIGKILL` înainte ca slotul să fie eliberat și clientul să primească `504`. Erorile obișnuite ale paginii, URL-urile invalide, timeout-urile și anulările nu sunt reîncercate.
 
 Chrome este reciclat controlat după `BROWSER_MAX_REQUESTS` documente sau după `BROWSER_MAX_UPTIME_SECONDS`, fără a închide pagini active. Valoarea `0` dezactivează limita respectivă. La `SIGTERM`/`SIGINT`, cererile noi și cele încă în coadă primesc `503`, cererile active sunt lăsate să termine, apoi browserul este închis. `SHUTDOWN_TIMEOUT_MS` rămâne limita forțată de oprire.
+
+## Securitate și setări noi
+
+| Variabilă | Implicit | Rol |
+|---|---|---|
+| `PDF_BLOCK_PRIVATE_NETWORKS` | `true` | Blochează URL-urile (inclusiv redirecturi, iframe-uri, imagini, scripturi) care ajung la `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` (metadata cloud), IPv6 local etc. URL-ul principal blocat primește `400`. |
+| `PDF_ALLOWED_HOSTS` | gol | Listă separată prin virgulă de hosturi interne permise totuși, de exemplu `intranet.firma.ro,*.intern.firma.ro,10.0.0.15`. |
+| `IGNORE_HTTPS_ERRORS` | `true` | Acceptă certificate expirate/self-signed. Puneți `false` dacă nu randați site-uri cu certificate invalide. |
+| `CHROME_NO_SANDBOX` | `false` | Chrome rulează cu sandbox. Puneți `true` doar dacă Chrome nu pornește pe server (se vede în `journalctl -u html2pdf`). |
+| `NETWORK_IDLE_TIMEOUT_MS` | `10000` | Cât se așteaptă maxim ca imaginile și resursele să termine de încărcat; `0` revine la comportamentul vechi. `NETWORK_IDLE_TIME_MS` (implicit `500`) este pauza de rețea considerată „gata”. |
+| `MAX_PENDING_PER_KEY` | `100` | Câte cereri (în coadă + active) poate avea o singură cheie API; peste limită răspunsul este `429`. `0` dezactivează limita. |
+| `MAX_HTML_BYTES` | `5242880` | Dimensiunea maximă a body-ului pentru `POST /pdf`. |
+| `LOG_RETENTION_DAYS` | `30` | Logurile zilnice mai vechi sunt șterse automat; `0` le păstrează pe toate. |
+| `ALLOW_QUERY_API_KEY` | `true` | Cu `false`, cheia API este acceptată doar în headerul `X-API-Key` (recomandat, URL-urile ajung în loguri de proxy). |
+| `TRUST_PROXY` | `loopback` | Proxy-urile ale căror `X-Forwarded-For` sunt crezute pentru IP-ul din log. Setați IP-ul/subnetul load balancerului dacă există unul extern. |
+
+> Dacă randați pagini din rețeaua internă, adăugați hosturile în `PDF_ALLOWED_HOSTS` **înainte** de update; altfel acele cereri vor primi `400 URL not allowed`.
+
+Protecția verifică DNS-ul înainte de fiecare cerere a paginii. Rămân în afara ei conexiunile WebSocket/WebRTC deschise din JavaScript și atacurile de tip DNS rebinding cu TTL foarte mic; pentru izolare completă rulați serverul într-o rețea fără acces la servicii interne.
 
 ## Cheia master
 
@@ -92,7 +125,10 @@ Scriptul nu înlocuiește o cheie existentă și o afișează numai la creare.
 
 ```bash
 curl http://127.0.0.1:8214/health
+curl http://127.0.0.1:8214/health -H 'Authorization: Bearer CHEIA_MASTER'
 ```
+
+Fără cheia master răspunsul conține doar `status`, `browser` și `shuttingDown`. Cu cheia master include și versiunea Chrome, coada, operațiile active, metrics și memoria.
 
 ### Generare PDF
 
@@ -111,6 +147,33 @@ curl --get 'http://127.0.0.1:8214/pdf' \
   --data-urlencode 'apikey=CHEIA_API' \
   --output pagina.pdf
 ```
+
+Opțiuni (în query string pentru `GET`, în JSON pentru `POST`):
+
+- `format`: `A3`, `A4` (implicit), `A5`, `Letter`, `Legal`, `Tabloid`;
+- `landscape`: `true`/`false`;
+- `margin`: în mm, `20` (toate laturile), `20,15` (sus-jos, stânga-dreapta) sau `20,15,20,15` (sus, dreapta, jos, stânga); implicit `20,15`;
+- `filename`: numele fișierului din `Content-Disposition` (implicit `document.pdf`);
+- `download`: `true` trimite `attachment` în loc de `inline`.
+
+```bash
+curl --get 'http://127.0.0.1:8214/pdf' \
+  --data-urlencode 'url=https://example.com' \
+  --data-urlencode 'format=A4' --data-urlencode 'landscape=true' \
+  --data-urlencode 'margin=10,15' --data-urlencode 'filename=raport' \
+  -H 'X-API-Key: CHEIA_API' --output raport.pdf
+```
+
+### Generare PDF din HTML
+
+```bash
+curl -X POST 'http://127.0.0.1:8214/pdf' \
+  -H 'X-API-Key: CHEIA_API' -H 'Content-Type: application/json' \
+  -d '{"html":"<h1>Factura 12</h1>","format":"A4","filename":"factura-12"}' \
+  --output factura.pdf
+```
+
+Resursele externe din HTML (imagini, fonturi, CSS) trec prin aceeași protecție de rețea.
 
 ### Creare cheie API
 
@@ -155,7 +218,7 @@ Dezactivarea, reactivarea și ștergerea au efect imediat, fără restart.
 
 ## Update sigur în producție
 
-Repository-ul Git și aplicația instalată sunt același director: `/home/pdf/server`. `update.sh` validează direct fișierele aduse de `git pull`; nu copiază aplicația din alt checkout. Nu instalează Node.js sau Chrome, nu creează utilizatori, nu schimbă systemd și nu înlocuiește configurația, cheile sau logurile.
+Repository-ul Git și aplicația instalată sunt același director: `/home/pdf/server`. `update.sh` validează direct fișierele aduse de `git pull`; nu copiază aplicația din alt checkout. Nu instalează Node.js sau Chrome, nu creează utilizatori și nu înlocuiește configurația, cheile sau logurile. Necesită Node.js 22.12 sau mai nou. Singura atingere a systemd: dacă watchdog-ul este deja instalat și copia lui root este veche, după un update reușit este reinstalat cu `scripts/install-watchdog.sh`. Se păstrează ultimele `BACKUP_KEEP` (implicit 5) backup-uri din `/home/pdf/server-backups`; cele mai vechi sunt șterse.
 
 Fluxul de update este:
 
@@ -197,7 +260,7 @@ cd /home/pdf/server
 sudo ./scripts/install-watchdog.sh
 ```
 
-Acest script activează doar `html2pdf-watchdog.timer`; nu repornește și nu pornește `html2pdf.service`. Timerul verifică la 30 de secunde răspunsul HTTP `200` și JSON-ul `{"status":"ok","browser":"connected"}`. După două eșecuri consecutive repornește serviciul, apoi verifică din nou. Cooldown-ul implicit este 60 de secunde, iar starea și lock-ul sunt exclusiv în `/run/html2pdf-watchdog`.
+Watchdog-ul rulează ca root, deci scriptul este copiat în `/usr/local/lib/html2pdf/watchdog.sh` (owner root), iar setările `WATCHDOG_*` sunt citite din `/etc/default/html2pdf-watchdog` (owner root; la prima instalare sunt preluate din `environment`). Astfel utilizatorul `pdf`, care deține `/home/pdf/server`, nu poate modifica nimic din ce execută root. Scriptul activează doar `html2pdf-watchdog.timer`; nu repornește și nu pornește `html2pdf.service`. Timerul verifică la 30 de secunde răspunsul HTTP `200` și JSON-ul `{"status":"ok","browser":"connected"}`. După două eșecuri consecutive repornește serviciul, apoi verifică din nou. Cooldown-ul implicit este 60 de secunde, iar starea și lock-ul sunt exclusiv în `/run/html2pdf-watchdog`.
 
 Diagnostic:
 
@@ -230,9 +293,9 @@ SQLite conține numai fingerprintul SHA-256, nu cheia API completă. Evenimentel
 - `request_count`: request `/pdf` cu o cheie validă;
 - `started_count`: conversie preluată din coadă;
 - `success_count`, `error_count`, `timeout_count`: rezultatul final;
-- `queue_rejected_count`: coadă plină;
+- `queue_rejected_count`: coadă plină sau limita per cheie depășită (`429`);
 - `client_aborted_count`: client deconectat înainte de răspuns;
-- `validation_error_count`: URL lipsă sau invalid după autentificare.
+- `validation_error_count`: URL/opțiuni lipsă sau invalide, ori URL blocat de protecția de rețea, după autentificare.
 
 Durata nu include timpul din coadă, iar statisticile zilnice folosesc UTC. La ștergerea unei chei, statisticile și ultimul nume rămân, dar cheia completă nu este păstrată.
 
@@ -267,6 +330,7 @@ Selectați environmentul `server-pdf local` și completați local `master_key`. 
 node --check server.js
 node --check key-store.js
 node --check metrics-store.js
+node --check network-guard.js
 node --check scripts/init-metrics-db.js
 npm test
 ```

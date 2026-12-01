@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 INSTALL_DIR="/home/pdf/server"
 BACKUP_ROOT="/home/pdf/server-backups"
+BACKUP_KEEP="${BACKUP_KEEP:-5}"
 MARKER_FILE="${INSTALL_DIR}/.deployed-commit"
 SERVICE="html2pdf.service"
 BACKUP_DIR=""
@@ -55,6 +56,30 @@ wait_for_health() {
   return 1
 }
 
+prune_backups() {
+  [[ "${BACKUP_KEEP}" =~ ^[1-9][0-9]*$ ]] || { log "BACKUP_KEEP is invalid; keeping all backups"; return 0; }
+  local name
+  # Backup directories are UTC timestamps, so a reverse sort lists the newest first.
+  while IFS= read -r name; do
+    [[ -n "${name}" && "${BACKUP_ROOT}/${name}" != "${BACKUP_DIR}" ]] || continue
+    rm -rf -- "${BACKUP_ROOT:?}/${name}"
+    log "Removed old backup ${name}"
+  done < <(find "${BACKUP_ROOT}" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+    -regex '.*/[0-9]{8}T[0-9]{6}Z' -printf '%f\n' | sort -r | tail -n +$((BACKUP_KEEP + 1)))
+}
+
+refresh_watchdog() {
+  local unit="/etc/systemd/system/html2pdf-watchdog.service"
+  [[ -f "${unit}" ]] || return 0
+  if grep -q '/home/pdf/server/scripts/watchdog.sh' "${unit}" ||
+      ! cmp -s scripts/watchdog.sh /usr/local/lib/html2pdf/watchdog.sh ||
+      ! cmp -s systemd/html2pdf-watchdog.service "${unit}"; then
+    log "Refreshing the root-owned watchdog installation"
+    bash scripts/install-watchdog.sh >/dev/null ||
+      log "WARNING: watchdog refresh failed; run: sudo ./scripts/install-watchdog.sh"
+  fi
+}
+
 rollback() {
   local exit_code=$?
   trap - ERR
@@ -105,11 +130,13 @@ trap rollback ERR
 [[ -d .git ]] || die "/home/pdf/server is not a Git repository."
 exec 9>/run/lock/html2pdf-update.lock
 flock -n 9 || die "Another server-pdf update is already running."
-[[ -f server.js && -f key-store.js && -f metrics-store.js && -f metrics-worker.js && -f scripts/init-metrics-db.js && -f package.json && -f package-lock.json ]] || die "Application files are incomplete."
+[[ -f server.js && -f key-store.js && -f metrics-store.js && -f metrics-worker.js && -f network-guard.js && -f scripts/init-metrics-db.js && -f package.json && -f package-lock.json ]] || die "Application files are incomplete."
 [[ -d node_modules ]] || die "Existing node_modules directory is missing."
 [[ -f /etc/systemd/system/html2pdf.service ]] || die "Systemd unit is missing."
 systemctl is-active --quiet "${SERVICE}" || die "Service ${SERVICE} is not active."
 id pdf >/dev/null 2>&1 || die "Linux user 'pdf' does not exist."
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)' ||
+  die "Node.js >= 22.12 is required (puppeteer-core 25); upgrade Node.js 22 first."
 [[ -z "$(git_safe status --porcelain --untracked-files=all)" ]] || die "Refusing update from a dirty repository."
 
 NEW_COMMIT="$(git_safe rev-parse --verify HEAD^{commit})" || die "HEAD is not a valid commit."
@@ -161,6 +188,7 @@ node --check server.js
 node --check key-store.js
 node --check metrics-store.js
 node --check metrics-worker.js
+node --check network-guard.js
 node --check scripts/init-metrics-db.js
 node -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.close();'
 validate_json package.json
@@ -195,3 +223,5 @@ write_deployed_commit "${NEW_COMMIT}"
 trap - ERR
 log "Update completed successfully at ${NEW_COMMIT}."
 log "Backup retained at ${BACKUP_DIR}"
+prune_backups
+refresh_watchdog

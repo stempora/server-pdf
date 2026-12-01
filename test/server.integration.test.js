@@ -54,6 +54,7 @@ test('admin lifecycle is immediate and preserves legacy PDF authentication', asy
       API_KEY_METADATA_FILE: path.join(directory, 'api-key-metadata.json'),
       LOG_DIR: path.join(directory, 'logs'),
       RENDER_DELAY_MS: '0',
+      PDF_ALLOWED_HOSTS: 'example.com,example.org,example.net',
       METRICS_ENABLED: 'false'
     },
     stdio: ['ignore', 'pipe', 'pipe']

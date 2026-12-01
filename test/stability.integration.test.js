@@ -45,6 +45,7 @@ async function startServer(t, overrides = {}) {
       MOCK_PUPPETEER_STATE_FILE: stateFile,
       MOCK_SIGNAL_STDIN: '1',
       RENDER_DELAY_MS: '0',
+      PDF_ALLOWED_HOSTS: 'example.com,example.org,example.net',
       BROWSER_MAX_REQUESTS: '0',
       BROWSER_MAX_UPTIME_SECONDS: '0',
       METRICS_ENABLED: 'false',
@@ -130,7 +131,7 @@ test('timeout cleanup holds the concurrency slot until the original operation st
   assert.equal(state.maxActivePdfCalls, 1);
   assert.equal(state.launches, 1, 'Timeout cleanup must not retry');
 
-  const health = await (await fetch(`${server.base}/health`)).json();
+  const health = await (await fetch(`${server.base}/health`, { headers: { Authorization: 'Bearer master' } })).json();
   assert.deepEqual(health.operations, { activePages: 0, activePdfOperations: 0 });
 });
 
@@ -152,7 +153,7 @@ test('failed page close recycles the affected browser and still returns 504', as
   assert.equal(server.state().maxActivePdfCalls, 1);
   assert.doesNotMatch(server.output(), /Chrome ready; retrying request/);
   assert.equal((await server.pdf('https://example.org/')).status, 200);
-  const health = await (await fetch(`${server.base}/health`)).json();
+  const health = await (await fetch(`${server.base}/health`, { headers: { Authorization: 'Bearer master' } })).json();
   assert.deepEqual(health.operations, { activePages: 0, activePdfOperations: 0 });
 });
 
@@ -196,7 +197,7 @@ for (const scenario of [
 
     assert.equal((await server.pdf('https://example.org/')).status, 200);
     assert.equal(server.state().maxActivePdfCalls, 1);
-    const health = await (await fetch(`${server.base}/health`)).json();
+    const health = await (await fetch(`${server.base}/health`, { headers: { Authorization: 'Bearer master' } })).json();
     assert.deepEqual(health.operations, { activePages: 0, activePdfOperations: 0 });
   });
 }
@@ -245,7 +246,7 @@ test('shutdown drains active work, rejects queued work, then closes Chrome', asy
   const queued = server.pdf('https://example.org/');
   let pending = false;
   for (let attempt = 0; attempt < 50; attempt += 1) {
-    const health = await (await fetch(`${server.base}/health`)).json();
+    const health = await (await fetch(`${server.base}/health`, { headers: { Authorization: 'Bearer master' } })).json();
     if (health.queue.pending === 1) { pending = true; break; }
     await new Promise(resolve => setTimeout(resolve, 10));
   }

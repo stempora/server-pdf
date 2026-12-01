@@ -38,7 +38,7 @@ function delay(ms, pageState) {
 }
 
 Module._load = function load(request, parent, isMain) {
-  if (request !== 'puppeteer') return originalLoad.call(this, request, parent, isMain);
+  if (request !== 'puppeteer-core') return originalLoad.call(this, request, parent, isMain);
 
   return {
     launch: async () => {
@@ -62,7 +62,7 @@ Module._load = function load(request, parent, isMain) {
       return {
         on() {},
         process: () => mockProcess,
-        isConnected: () => connected,
+        get connected() { return connected; },
         version: async () => `MockChrome/${thisGeneration}`,
         close: async () => {
           if (Array.from(browserPageStates).some(pageState => pageState.browserCloseHangs)) {
@@ -86,6 +86,16 @@ Module._load = function load(request, parent, isMain) {
           return {
             setDefaultNavigationTimeout() {},
             setDefaultTimeout() {},
+            setRequestInterception: async enabled => {
+              record('request-interception', { enabled });
+            },
+            on() {},
+            mainFrame: () => null,
+            waitForNetworkIdle: async () => {},
+            setContent: async html => {
+              targetUrl = 'about:blank';
+              record('set-content', { length: html.length, browserGeneration: thisGeneration });
+            },
             goto: async url => {
               targetUrl = url;
               const parsed = new URL(url);
@@ -93,7 +103,8 @@ Module._load = function load(request, parent, isMain) {
               pageState.operationNever = parsed.searchParams.get('mockOperationNever') === '1';
             },
             evaluate: async () => {},
-            pdf: async () => {
+            pdf: async options => {
+              record('pdf-options', { options });
               activePdfCalls += 1;
               maxActivePdfCalls = Math.max(maxActivePdfCalls, activePdfCalls);
               pageState.pdfActive = true;

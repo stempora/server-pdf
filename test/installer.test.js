@@ -57,7 +57,9 @@ test('installer adds stability defaults only to a newly created environment and 
     'WATCHDOG_RESTART_COOLDOWN_SECONDS=60'
   ]) assert.ok(installer.includes(setting), `Missing ${setting}`);
   assert.ok(installer.indexOf('scripts/install-watchdog.sh') > installer.indexOf('curl --silent --fail http://127.0.0.1:8214/health'));
-  assert.doesNotMatch(updater, /install-watchdog|html2pdf-watchdog/);
+  // The updater only refreshes an already installed watchdog, after the service is healthy.
+  assert.ok(updater.indexOf('refresh_watchdog\n') > updater.indexOf('write_deployed_commit "${NEW_COMMIT}"'));
+  assert.match(updater, /\[\[ -f "\$\{unit\}" \]\] \|\| return 0/);
   assert.doesNotMatch(watchdogInstaller, /(?:restart|start) html2pdf\.service/);
 });
 

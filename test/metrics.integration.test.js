@@ -48,6 +48,7 @@ async function start(t, overrides = {}, corruptMetrics = false) {
       MOCK_PUPPETEER_STATE_FILE: stateFile,
       MOCK_SIGNAL_STDIN: '1',
       RENDER_DELAY_MS: '0',
+      PDF_ALLOWED_HOSTS: 'example.com,example.org,example.net',
       ...overrides
     },
     stdio: ['pipe', 'pipe', 'pipe']
@@ -157,7 +158,7 @@ test('new and deleted keys retain zero/default and historical metrics without st
 test('corrupt metrics database is fail-open for PDF and health', async t => {
   const server = await start(t, {}, true);
   assert.equal((await server.pdf('https://example.com/')).status, 200);
-  const health = await (await fetch(`${server.base}/health`)).json();
+  const health = await (await fetch(`${server.base}/health`, { headers: { Authorization: 'Bearer master' } })).json();
   assert.equal(health.status, 'ok');
   assert.equal(health.browser, 'connected');
   assert.equal(health.metrics.status, 'error');
