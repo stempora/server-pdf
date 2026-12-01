@@ -1222,6 +1222,12 @@ async function main() {
   }
 
   async function handlePdfRequest(req, res, input) {
+    // req.destroyed cannot signal a disconnect: Node destroys the request stream
+    // as soon as a POST body has been fully read. Track the response instead.
+    let clientClosed = false;
+    res.once('close', () => { clientClosed = true; });
+    const clientGone = () => clientClosed || res.writableEnded;
+
     if (shuttingDown) {
       return res
         .status(503)
@@ -1269,7 +1275,7 @@ async function main() {
     const download = source.pdfOptions.download;
     source.pdfOptions = source.pdfOptions.pdf;
 
-    if (res.writableEnded || req.destroyed) return;
+    if (clientGone()) return;
 
     if (limit.pendingCount >= MAX_QUEUE_SIZE) {
       metricsStore.record(req.apiKey, req.apiKeyName, 'queue_rejected');
@@ -1314,10 +1320,7 @@ async function main() {
 
     limit(async () => {
       queuedPdfRequests.delete(queuedRequest);
-      if (
-        res.writableEnded ||
-        req.destroyed
-      ) {
+      if (clientGone()) {
         return;
       }
 

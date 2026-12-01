@@ -142,6 +142,25 @@ test('PDF options, filename and POST html are applied', async t => {
   assert.equal(largeHtml.status, 200);
 });
 
+test('queued POST requests are answered once a slot frees up', async t => {
+  const server = await startServer(t, { MAX_CONCURRENT_REQUESTS: '1' });
+  const slow = server.pdf(`url=${encodeURIComponent('https://example.com/?mockDelay=300')}`);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const post = body => fetch(`${server.base}/pdf`, {
+    method: 'POST',
+    headers: { 'X-API-Key': 'key-a', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000)
+  });
+  const [html, url] = await Promise.all([
+    post({ html: '<p>queued</p>' }),
+    post({ url: 'https://example.com/' })
+  ]);
+  assert.equal((await slow).status, 200);
+  assert.equal(html.status, 200);
+  assert.equal(url.status, 200);
+});
+
 test('POST body above MAX_HTML_BYTES is rejected with 413', async t => {
   const server = await startServer(t, { MAX_HTML_BYTES: '2048' });
   const response = await fetch(`${server.base}/pdf`, {
